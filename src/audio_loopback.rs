@@ -9,10 +9,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::Duration;
 
-use windows::core::GUID;
+use windows::core::{GUID, Interface};
 use windows::Win32::Media::Audio::{
-    eConsole, eRender, IAudioCaptureClient, IAudioClient, IMMDevice, IMMDeviceEnumerator,
-    WAVEFORMATEX, AUDCLNT_BUFFERFLAGS_SILENT, AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
+    eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioSessionManager2, IMMDevice,
+    IMMDeviceEnumerator, ISimpleAudioVolume, WAVEFORMATEX, AUDCLNT_BUFFERFLAGS_SILENT,
+    AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK,
 };
 use windows::Win32::System::Com::{
     CLSCTX, CLSCTX_ALL, CoCreateInstance, CoInitializeEx, CoTaskMemFree, CoUninitialize,
@@ -169,20 +170,19 @@ fn run_capture(
         unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
         return Err("Audio render device reports no channels/rate".into());
     }
-    unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
 
-    unsafe {
-        client
-            .Initialize(
-                AUDCLNT_SHAREMODE_SHARED,
-                AUDCLNT_STREAMFLAGS_LOOPBACK,
-                0,
-                0,
-                wfx,
-                None,
-            )
-            .map_err(|e| format!("IAudioClient::Initialize loopback failed: {e}"))?;
-    }
+    let init_res = unsafe {
+        client.Initialize(
+            AUDCLNT_SHAREMODE_SHARED,
+            AUDCLNT_STREAMFLAGS_LOOPBACK,
+            0,
+            0,
+            mix_ptr,
+            None,
+        )
+    };
+    unsafe { CoTaskMemFree(Some(mix_ptr as *const _)) };
+    init_res.map_err(|e| format!("IAudioClient::Initialize loopback failed: {e}"))?;
     let capture: IAudioCaptureClient = unsafe {
         client
             .GetService::<IAudioCaptureClient>()
@@ -245,8 +245,10 @@ fn run_capture(
                 let len = g.len();
                 g.resize(len + total, 0);
             } else {
-                let src = unsafe { std::slice::from_raw_parts(data, total) };
-                if is_float {
+                let bytes_per_sample = ((bits as usize) / 8).max(1);
+                let byte_len = total * bytes_per_sample;
+                let src = unsafe { std::slice::from_raw_parts(data, byte_len) };
+                if is_float && bits == 32 {
                     for chunk in src.chunks_exact(4) {
                         let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                         peak = peak.max(v.abs());
@@ -306,14 +308,58 @@ fn run_capture(
 /// Returns (channels, sample_rate, bits_per_sample, is_ieee_float).
 fn describe_format(wfx: &WAVEFORMATEX) -> (u16, u32, u16, bool) {
     if wfx.wFormatTag == WAVE_FORMAT_EXTENSIBLE {
-        let ext = unsafe { &*(wfx as *const WAVEFORMATEX as *const windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE) };
-        let sub_ptr = unsafe { (ext as *const windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE).cast::<u8>().add(std::mem::size_of::<WAVEFORMATEX>()).cast::<GUID>() };
-        let sub = unsafe { std::ptr::read_unaligned(sub_ptr) };
+        let ext = unsafe {
+            std::ptr::read_unaligned(
+                wfx as *const WAVEFORMATEX as *const windows::Win32::Media::Audio::WAVEFORMATEXTENSIBLE,
+            )
+        };
+        let sub = ext.SubFormat;
         let is_float = sub == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
         (wfx.nChannels, wfx.nSamplesPerSec, wfx.wBitsPerSample, is_float)
     } else {
         // WAVE_FORMAT_IEEE_FLOAT == 3; PCM is 1 and 16-bit PCM only here.
         let is_float = wfx.wFormatTag == 3;
         (wfx.nChannels, wfx.nSamplesPerSec, wfx.wBitsPerSample, is_float)
+    }
+}
+
+/// Mutes or unmutes all active application audio sessions on the default Windows
+/// playback device (works across elevated/admin apps when ClipRec runs as Administrator).
+pub fn set_all_apps_muted(mute: bool) -> Result<usize, String> {
+    unsafe {
+        let hr = CoInitializeEx(None, COINIT_MULTITHREADED);
+        let did_init = hr.is_ok();
+        let res = (|| -> Result<usize, String> {
+            let enumerator: IMMDeviceEnumerator =
+                CoCreateInstance(&CLSID_MMDEVICE_ENUMERATOR, None, CLSCTX_ALL)
+                    .map_err(|e| format!("MMDeviceEnumerator failed: {e}"))?;
+            let device: IMMDevice = enumerator
+                .GetDefaultAudioEndpoint(eRender, eConsole)
+                .map_err(|e| format!("Default render endpoint failed: {e}"))?;
+            let mgr: IAudioSessionManager2 = device
+                .Activate(CLSCTX_ALL, None)
+                .map_err(|e| format!("IAudioSessionManager2 activate failed: {e}"))?;
+            let session_enum = mgr
+                .GetSessionEnumerator()
+                .map_err(|e| format!("GetSessionEnumerator failed: {e}"))?;
+            let count = session_enum
+                .GetCount()
+                .map_err(|e| format!("GetCount failed: {e}"))?;
+            let mut affected = 0usize;
+            for i in 0..count {
+                if let Ok(ctrl) = session_enum.GetSession(i) {
+                    if let Ok(vol) = ctrl.cast::<ISimpleAudioVolume>() {
+                        if vol.SetMute(mute, std::ptr::null()).is_ok() {
+                            affected += 1;
+                        }
+                    }
+                }
+            }
+            Ok(affected)
+        })();
+        if did_init {
+            CoUninitialize();
+        }
+        res
     }
 }

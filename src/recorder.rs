@@ -169,15 +169,17 @@ pub fn composite_webcam(frame: &mut RgbaImage, cam: &RgbaImage, size: WebcamSize
     }
     let bubble = cover_resize(cam, d, d);
     let r = d as f32 / 2.0;
+    let r_sq = r * r;
     let border = (d as f32 * 0.035).max(2.0);
     for y in 0..d {
         for x in 0..d {
             let dx = x as f32 + 0.5 - r;
             let dy = y as f32 + 0.5 - r;
-            let dist = (dx * dx + dy * dy).sqrt();
-            if dist > r {
+            let dist_sq = dx * dx + dy * dy;
+            if dist_sq > r_sq {
                 continue;
             }
+            let dist = dist_sq.sqrt();
             let alpha = (r - dist).clamp(0.0, 1.0); // anti-aliased rim
             let src = if dist > r - border {
                 Rgba([255, 255, 255, 255])
