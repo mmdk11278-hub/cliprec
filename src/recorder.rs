@@ -169,17 +169,15 @@ pub fn composite_webcam(frame: &mut RgbaImage, cam: &RgbaImage, size: WebcamSize
     }
     let bubble = cover_resize(cam, d, d);
     let r = d as f32 / 2.0;
-    let r_sq = r * r;
     let border = (d as f32 * 0.035).max(2.0);
     for y in 0..d {
         for x in 0..d {
             let dx = x as f32 + 0.5 - r;
             let dy = y as f32 + 0.5 - r;
-            let dist_sq = dx * dx + dy * dy;
-            if dist_sq > r_sq {
+            let dist = (dx * dx + dy * dy).sqrt();
+            if dist > r {
                 continue;
             }
-            let dist = dist_sq.sqrt();
             let alpha = (r - dist).clamp(0.0, 1.0); // anti-aliased rim
             let src = if dist > r - border {
                 Rgba([255, 255, 255, 255])
@@ -791,6 +789,14 @@ fn record_loop(
     let mut active_elapsed = Duration::ZERO;
     let mut last_active_tick = Instant::now();
     let mut total_audio_samples_captured: usize = 0;
+    // Continuous (stateful) resamplers: no per-chunk discontinuities / buzzing.
+    let out_rate = audio_sample_rate.max(1);
+    let mut mic_rs = StreamResampler::new(mic_rate, mic_channels, out_rate);
+    let mut sys_rs = StreamResampler::new(sys_rate, sys_channels, out_rate);
+    let mut mic_acc: Vec<f32> = Vec::new();
+    let mut sys_acc: Vec<f32> = Vec::new();
+    let mut mic_seen = false;
+    let mut emitted: usize = 0;
 
     // DXGI Desktop Duplication: real GPU-desktop capture with GDI fallback.
     let mut dxgi: Option<DxgiCapturer> = if cfg.use_dxgi {
@@ -901,28 +907,54 @@ fn record_loop(
 
         // Drain mic + system audio, mix to 48 kHz stereo, send to the encoder.
         if use_audio_track {
-            let mic_chunk = if cfg.record_mic {
-                drain_all(&audio_samples)
+            let mic_raw = if cfg.record_mic { drain_all(&audio_samples) } else { Vec::new() };
+            let sys_raw = if cfg.record_system_audio { drain_all(&sys_samples) } else { Vec::new() };
+            mic_rs.push(&mic_raw, &mut mic_acc);
+            sys_rs.push(&sys_raw, &mut sys_acc);
+            if !mic_acc.is_empty() {
+                mic_seen = true;
+            }
+            // Mic hardware clock is the master when present; otherwise wall clock.
+            let want = if cfg.record_mic && mic_seen {
+                mic_acc.len() & !1
             } else {
-                Vec::new()
+                let target = (active_elapsed.as_secs_f64() * out_rate as f64).round() as usize * 2;
+                target.saturating_sub(emitted) & !1
             };
-            let sys_chunk = if cfg.record_system_audio {
-                drain_all(&sys_samples)
-            } else {
-                Vec::new()
+            let take = |acc: &mut Vec<f32>| -> Vec<f32> {
+                if acc.len() >= want {
+                    acc.drain(..want).collect()
+                } else {
+                    let mut v: Vec<f32> = acc.drain(..).collect();
+                    v.resize(want, 0.0);
+                    v
+                }
             };
-            let chunk = mix_audio(
-                &mic_chunk,
-                mic_rate,
-                mic_channels,
-                &sys_chunk,
-                sys_rate,
-                sys_channels,
-                audio_sample_rate,
-                audio_channels,
-            );
-            total_audio_samples_captured += chunk.len();
-            let _ = enc_tx.send(EncoderCmd::Audio(chunk));
+            let mic_part = take(&mut mic_acc);
+            let sys_part = take(&mut sys_acc);
+            // Bound latency of a source that runs ahead (max 0.5 s buffered).
+            let cap = out_rate as usize;
+            for acc in [&mut mic_acc, &mut sys_acc] {
+                if acc.len() > cap {
+                    let ex = (acc.len() - cap) & !1;
+                    acc.drain(..ex);
+                }
+            }
+            let mut chunk: Vec<i16> = Vec::with_capacity(want);
+            for i in 0..want {
+                let sum = mic_part[i] + sys_part[i];
+                let s = if sum.abs() <= 0.85 {
+                    sum
+                } else {
+                    sum.signum() * (0.85 + 0.15 * ((sum.abs() - 0.85) / 0.15).tanh())
+                };
+                chunk.push((s * 32767.0) as i16);
+            }
+            emitted += want;
+            if !chunk.is_empty() {
+                total_audio_samples_captured += chunk.len();
+                let _ = enc_tx.send(EncoderCmd::Audio(chunk));
+            }
         }
 
         // Store latest frame in RAM (zero-copy Arc) for instant non-blocking mid-recording screenshots
@@ -993,7 +1025,54 @@ fn decay_level(level: &Arc<AtomicU32>) {
     level.store((cur * 0.70).to_bits(), Ordering::Relaxed);
 }
 
-/// Mixes microphone + system audio into one stereo track at `out_rate`.
+/// Continuous linear resampler to interleaved stereo f32. Keeps its phase and
+/// last samples between calls so chunk boundaries are seamless.
+struct StreamResampler {
+    step: f64,
+    src_ch: usize,
+    carry: Vec<i16>,
+    buf: Vec<[f32; 2]>,
+    pos: f64,
+}
+
+impl StreamResampler {
+    fn new(src_rate: u32, src_ch: u16, out_rate: u32) -> Self {
+        Self {
+            step: src_rate.max(1) as f64 / out_rate.max(1) as f64,
+            src_ch: src_ch.max(1) as usize,
+            carry: Vec::new(),
+            buf: Vec::new(),
+            pos: 0.0,
+        }
+    }
+
+    fn push(&mut self, data: &[i16], out: &mut Vec<f32>) {
+        self.carry.extend_from_slice(data);
+        let ch = self.src_ch;
+        let frames = self.carry.len() / ch;
+        for f in 0..frames {
+            let base = f * ch;
+            let l = self.carry[base] as f32 / 32768.0;
+            let r = if ch >= 2 { self.carry[base + 1] as f32 / 32768.0 } else { l };
+            self.buf.push([l, r]);
+        }
+        self.carry.drain(..frames * ch);
+        while self.pos + 1.0 < self.buf.len() as f64 {
+            let i = self.pos.floor() as usize;
+            let fr = (self.pos - i as f64) as f32;
+            let a = self.buf[i];
+            let b = self.buf[i + 1];
+            out.push(a[0] + (b[0] - a[0]) * fr);
+            out.push(a[1] + (b[1] - a[1]) * fr);
+            self.pos += self.step;
+        }
+        let n = (self.pos.floor() as usize).min(self.buf.len());
+        self.buf.drain(..n);
+        self.pos -= n as f64;
+    }
+}
+
+/// (legacy) Mixes microphone + system audio into one stereo track at `out_rate`.
 /// Both sources are linearly resampled to (out_rate, 2ch) and summed with
 /// soft clipping at ±1.0.
 fn mix_audio(

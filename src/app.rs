@@ -544,10 +544,6 @@ impl ClipRecApp {
             self.auto_minimized_for_rec = true;
         }
 
-        if self.settings.mute_other_apps {
-            let _ = crate::audio_loopback::set_all_apps_muted(true);
-        }
-
         self.show_toast(
             format!(
                 "Recording started ({}x{} @ {} FPS)",
@@ -603,10 +599,6 @@ impl ClipRecApp {
         } else {
             None
         };
-        if self.settings.mute_other_apps {
-            let _ = crate::audio_loopback::set_all_apps_muted(false);
-        }
-
         let max_h = self.settings.quality.max_height().min(1080);
         let mut out = rec.handle.finish();
 
@@ -871,10 +863,10 @@ impl ClipRecApp {
                     if let Some(ref rec) = self.active_rec {
                         let _ = rec.handle.take_preview();
                     }
-                    ctx.request_repaint_after(Duration::from_millis(250));
+                    ctx.request_repaint_after(Duration::from_millis(120));
                 } else {
-                    // Capture/encode happens on the recorder thread; UI refreshes ~15x/s to stay ultra-fast
-                    ctx.request_repaint_after(Duration::from_millis(66));
+                    // Capture/encode happens on the recorder thread; UI only refreshes ~30x/s
+                    ctx.request_repaint_after(Duration::from_millis(33));
                     if let Some(img) = self.active_rec.as_ref().and_then(|r| r.handle.take_preview()) {
                         let ci = rgba_to_color_image(&img);
                         match self.rec_preview_texture {
@@ -1961,24 +1953,6 @@ impl ClipRecApp {
                             } else {
                                 self.settings.webcam_bg = self.settings.webcam_bg.next();
                             }
-                            self.storage.save_settings(&self.settings);
-                        }
-
-                        let mute_apps_btn = egui::Button::new(
-                            RichText::new(if self.settings.mute_other_apps {
-                                "Mute Apps: On"
-                            } else {
-                                "Mute Apps: Off"
-                            })
-                            .size(12.0),
-                        )
-                        .fill(if self.settings.mute_other_apps { PURPLE_SOFT } else { Color32::WHITE });
-                        if ui
-                            .add(mute_apps_btn)
-                            .on_hover_text("Automatically mute all other Windows apps (including Admin apps) while recording")
-                            .clicked()
-                        {
-                            self.settings.mute_other_apps = !self.settings.mute_other_apps;
                             self.storage.save_settings(&self.settings);
                         }
 

@@ -237,8 +237,6 @@ pub struct AppSettings {
     pub cursor_style: CursorStyle,
     #[serde(default)]
     pub admin_capture_enabled: bool,
-    #[serde(default = "default_true")]
-    pub mute_other_apps: bool,
 }
 
 impl Default for AppSettings {
@@ -270,7 +268,6 @@ impl Default for AppSettings {
             encoder: EncoderKind::NativeMp4,
             cursor_style: CursorStyle::Halo,
             admin_capture_enabled: false,
-            mute_other_apps: true,
         }
     }
 }
